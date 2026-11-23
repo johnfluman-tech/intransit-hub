@@ -900,6 +900,9 @@ const _TP_WOULD_BE =/\b(?:tp|target(?:\s*price)?)\s+(?:would|will|should|could|c
 // Two MPNs glued with no separator in one OEM cell: "DMN2008LFU-7DMN2008LFU-13" (Bug 188, Gianna szbshx Nov 20)
 // → split where the cell's first 5 alphanumerics repeat. Returns [cell] when there's no glued repeat.
 function _splitGluedMpns(cell) {
+  // "PCA9560PW_;PCA9560PW118" — semicolon/pipe-listed cell (Bug 189, Astute Nov 23). Never split on commas ("BAS16L,315", Bug 146)
+  const _semi = String(cell || '').split(/\s*[;|]\s*/).filter(x => x.trim());
+  if (_semi.length > 1) return _semi.flatMap(_splitGluedMpns);
   const s = String(cell || '').trim();
   const head = s.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
   if (head.length < 5 || !/[A-Z]/.test(head)) return [s];
