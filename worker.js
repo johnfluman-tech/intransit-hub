@@ -924,6 +924,11 @@ function isMpnMatch(requestMpn, resultMpn) {
   // One OEM cell can list two parts: "ISO1640DWR  /ADUM2250ARWZ-RL" (Bug 103) — match either side of a spaced slash
   const _segs = String(resultMpn).split(/\s+\/\s*|\s*\/\s+/).filter(Boolean);
   if (_segs.length > 1) return _segs.some(seg => isMpnMatch(requestMpn, seg));
+  // OEM cell = MPN glued to a numeric internal PN: "KPSE7E12-10S-DZ115411-0207" (Bug 190, ASC Karolina Nov 23)
+  // → tail after the exact requested MPN is digits-dash-digits only. Variant suffixes (-3.3/NOPB, TR, etc.) never look like this.
+  const _reqU = String(requestMpn).toUpperCase().trim();
+  const _resU = String(resultMpn).toUpperCase().trim();
+  if (a.length >= 8 && _resU.startsWith(_reqU) && /^[\s_]*\d{5,}-\d{2,}$/.test(_resU.slice(_reqU.length))) return true;
   const shorter = a.length <= b.length ? a : b;
   const longer  = a.length <= b.length ? b : a;
   // One must start with the other and the trailing suffix â‰¤ 6 chars
@@ -1187,7 +1192,11 @@ async function handleEmailAgentCore(request, env) {
   const body = await request.json();
   const { thread_id, last_message_id, subject, sender, current_labels, prior_quotes } = body;
   // IC Source: Apps Script sends raw HTML body â€" parse the RFQ table here in the worker
-  let thread_content = body.thread_content || '';
+  // Full-width digits/punctuation "My target price is $２．５" → TP missed, 2nd TP request drafted (zayneLi STM32H743VGT6, Bug 192).
+  // Map U+FF01–FF5E to ASCII + ideographic space; Chinese text itself is untouched.
+  const _fw = s => String(s || '').replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/　/g, ' ');
+  if (body.last_msg_body) body.last_msg_body = _fw(body.last_msg_body);
+  let thread_content = _fw(body.thread_content || '');
   let icBuyerEmail = null;
   if (body.icsource_html) {
     const ic = parseICSourceHTML(body.icsource_html);
@@ -1215,6 +1224,9 @@ async function handleEmailAgentCore(request, env) {
       return _skip('David/Forte is on this thread');
     }
     if (_lf.includes('intransittech.com')) return _skip('last sender is @intransittech.com');
+    // Sales App Sourcing (Dec 8 2026): brokers answering OUR outgoing RFQs ("[IT-S1042]" subject, Reply-To sourcing+S1042@).
+    // They are sellers, not buyers — the Sourcing tab captures them; never draft buyer replies into these threads.
+    if (/\bIT-S\d{4,}\b|sourcing(\+S?\d+)?@intransittech\.com/i.test((body.subject || '') + '\n' + thread_content)) return _skip('Sourcing RFQ reply (Sales App)');
     // Blocked domains — catches buyer domains buried in messagesend@/autosend@ bodies too
     try {
       const { results: blockRows } = await env.DB.prepare(`SELECT key FROM rules WHERE type = 'blocked_domain'`).all();
@@ -1480,6 +1492,43 @@ async function handleEmailAgentCore(request, env) {
           }
         }
       } catch(e3) { /* fall through to no_bid */ }
+      // "J7KN-110-21 24D": extraction dropped the spaced suffix → OEM J7KN-110-21-24D-X001 rejected as a variant
+      // (Component Search Ravi, Bug 191, Nov 23). Retry with the short token AFTER the MPN joined on by a hyphen.
+      try {
+        const _escN = requestMpn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const _next = ((subject + '\n' + (thread_content || '')).match(new RegExp(_escN + '[ \\t]+([A-Za-z0-9]{1,5})\\b', 'i')) || [])[1];
+        if (_next && /[A-Za-z]/.test(_next) && /\d/.test(_next) && !/^\d+(?:pcs?|k|ea|units?|pc)$/i.test(_next) && !_MPN_GENERIC_WORDS.has(_next.toUpperCase())) {
+          const _joinedN = (requestMpn + '-' + _next).toUpperCase();
+          const inv4 = await lookupInventory(_joinedN).catch(() => null) || await lookupInventory(requestMpn);
+          const oemHit4 = (inv4?.oem_excess || []).filter(r => isMpnMatch(_joinedN, r.mpn));
+          if (oemHit4.length > 0 && !(inv4.in_stock || []).length) {
+            if (_tpDetect(thread_content) || _lastMsgTp(body.last_msg_body) !== null) {
+              return json({ action: 'no_action', reasoning: `Split MPN suffix joined (${_joinedN}) found in OEM EXCESS but buyer gave a TP — needs John`, mpn: _joinedN, buyer_email: null, draft_body: null, forte_entry: null, oem_delete_row: null });
+            }
+            await hubLog(env, 'email_automation', 'debug', `handleEmailAgent: split MPN suffix — "${requestMpn} ${_next}" found as ${oemHit4[0].mpn}`, { subject });
+            const has2k4 = oemHit4.some(r => /\$2,000 MIN|2000 MIN/i.test(r.notes || ''));
+            return json({ action: has2k4 ? 'request_tp_2000' : 'request_tp_500', reasoning: `Split MPN suffix joined (${_joinedN}) — OEM EXCESS exists, no TP given`, mpn: _joinedN, buyer_email: null, draft_body: tpRequestBody(oemLineMin(oemHit4, _joinedN)), forte_entry: null, oem_delete_row: null });
+          }
+        }
+      } catch(e4) { /* fall through to no_bid */ }
+      // "ATSHA204A-MAHDA-T" vs OEM "ATSHA204A-MAHDA-S": only the packaging suffix differs, the web-app search on the
+      // full MPN misses it → silent no_bid (Verified Electronics Jack, Bug 194, Nov 26). Retry on the base and ask similar.
+      try {
+        const _pk = requestMpn.match(/^(.{6,}?)-([A-Za-z]{1,3})$/);
+        if (_pk) {
+          const _baseQ = _pk[1];
+          const _nb = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+          const inv5 = await lookupInventory(_baseQ).catch(() => null);
+          const _cand = [...(inv5?.oem_excess || []), ...(inv5?.in_stock || []).filter(r => !/Warehouse#/i.test(r.notes || ''))]
+            .map(r => String(r.mpn || '').trim())
+            .filter(m => { const n = _nb(m), b = _nb(_baseQ); return n.startsWith(b) && /^[A-Z]{1,3}$/.test(n.slice(b.length)) && n !== _nb(requestMpn); });
+          if (_cand.length > 0) {
+            const _ours5 = _cand[0];
+            return json({ action: 'ask_similar_mpn', reasoning: `Packaging-suffix variant: buyer asked ${requestMpn}, inventory has ${[...new Set(_cand)].join(', ')}`, mpn: requestMpn, buyer_email: null,
+              draft_body: `We have ${_ours5} available — would you be able to use this part number? Please let us know and we will get back to you right away.`, forte_entry: null, oem_delete_row: null });
+          }
+        }
+      } catch(e5) { /* fall through to no_bid */ }
     }
     // Retry found nothing â€" determine response based on email source.
     // If the RFQ came through a listing site (netCOMPONENTS, IC Source), the buyer found our
@@ -3857,7 +3906,8 @@ function extractMpnHint(subject) {
   if (_mil) return _mil[1].toUpperCase();
   // "PN:ST3215SB32768H5HPWAA" / "P/N:XYZ" / "MPN#XYZ" — drop the label glued to the MPN (Vyrian, Bug 114)
   // "RFQ:TFBS4711-TR3" / "RFQ：TDA5235" (full-width colon) — the label glued on made the lookup miss → no_bid (Bug 125)
-  const tokens = cleaned.split(/[\s,;|\/\[\]()]+/).map(t => t.replace(/^(?:RFQ|RFP|RE|FWD?|INQ|REQ)[:：]+/i, '').replace(/^(?:M?PN|N|PART|P\/N)[:#]+/i, '').replace(/^[A-Za-z]{3,12}[:：]+(?=[A-Za-z0-9]*\d)/, '')
+  // "RFQ-NTHL060N090SC1" subject (Yi Hao andy, Bug 193) → hyphen-glued label looked up as the MPN → no_bid on OEM stock
+  const tokens = cleaned.split(/[\s,;|\/\[\]()]+/).map(t => t.replace(/^(?:RFQ|RFP|INQ)-(?=[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*\d|[A-Za-z0-9]*\d[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9\-.+#:]{6,}$)/i, '').replace(/^(?:RFQ|RFP|RE|FWD?|INQ|REQ)[:：]+/i, '').replace(/^(?:M?PN|N|PART|P\/N)[:#]+/i, '').replace(/^[A-Za-z]{3,12}[:：]+(?=[A-Za-z0-9]*\d)/, '')
     // Qty glued on with dashes: "PESD3V3L1BA115--34kpcs" → our own part read as a variant (e-z-key, Bug 144)
     .replace(/-{1,2}\d+(?:\.\d+)?\s*k?\s*(?:pcs?|pieces|units|ea)$/i, '').replace(/[:#：]+$/, ''));
   // "RFQ 100726B / NXP": a mostly-numeric code right after RFQ/PO/REF is the buyer's ref, not an MPN (Bug 115).
@@ -6368,7 +6418,9 @@ async function quoteForteRow(env, row, { dry = false, requote = false } = {}) {
     let qty = buyerQty && ourQty ? Math.min(buyerQty, ourQty) : (buyerQty || ourQty);
     if (moq && qty && qty < moq) qty = ourQty ? Math.min(moq, ourQty) : moq;                         // quote at the MOQ, not below it
     if (qty && qty * price < lineMin) { skipped.push(label + `: ${qty} x ${pStr} is under the $${lineMin} min`); continue; }
-    const lines = [`MPN: ${mpn}`, mfr && `Mfr: ${mfr}`, qty && `Qty: ${qty.toLocaleString('en-US')} pcs`, moq && `MOQ: ${moq.toLocaleString('en-US')} pcs`, dc && `Date code: ${dc}`,
+    // Show our full stock when it's more than the buyer asked for — "250 pcs" alone hid 3,433 on hand (row 5382, John Dec 7)
+    const qtyLine = qty && `Qty: ${qty.toLocaleString('en-US')} pcs` + (ourQty > qty ? ` (${ourQty.toLocaleString('en-US')} pcs available)` : '');
+    const lines = [`MPN: ${mpn}`, mfr && `Mfr: ${mfr}`, qtyLine, moq && `MOQ: ${moq.toLocaleString('en-US')} pcs`, dc && `Date code: ${dc}`,
       loc && `Stock location: ${loc}`, lt && `Lead time: ${lt}`, `Price: ${pStr}`].filter(Boolean);
     const html = `<div>Hello,<br><br>${prior ? `We have an updated offer for ${mpn}:` : `Following up on your inquiry for ${mpn}. We can offer:`}<br><br>${lines.join('<br>')}<br><br>Please let us know if you would like to proceed.</div>`;
     doneAddr.add(to.toLowerCase());
